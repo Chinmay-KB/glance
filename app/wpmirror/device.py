@@ -82,6 +82,12 @@ def _setupapi():
                                                           ctypes.POINTER(SP_DEVINFO_DATA)]
     setupapi.SetupDiEnumDeviceInfo.argtypes = [ctypes.c_void_p, wt.DWORD, ctypes.POINTER(SP_DEVINFO_DATA)]
     setupapi.SetupDiGetDevicePropertyW.restype = wt.BOOL
+    setupapi.SetupDiGetDevicePropertyW.argtypes = [ctypes.c_void_p,
+                                                   ctypes.POINTER(SP_DEVINFO_DATA),
+                                                   ctypes.POINTER(DEVPROPKEY),
+                                                   ctypes.POINTER(wt.DWORD),
+                                                   ctypes.c_void_p, wt.DWORD,
+                                                   ctypes.POINTER(wt.DWORD), wt.DWORD]
     setupapi.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
     return setupapi
 
@@ -114,14 +120,17 @@ def enumerate_projection_devices() -> list[ProjectionDevice]:
                 idx += 1
                 continue
             buf = (ctypes.c_char * needed.value)()
-            # MSVC layout: DWORD cbSize then WCHAR[1]; cbSize must be 6 on x64 too.
-            ctypes.memmove(buf, ctypes.byref(wt.DWORD(6)), 4)
+            # SP_DEVICE_INTERFACE_DETAIL_DATA_W: DWORD cbSize + WCHAR path[1].
+            # Required cbSize is 6 on x86, 8 on x64 (struct alignment) — getting
+            # this wrong makes the call fail and the device silently vanish.
+            cbsize = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 6
+            ctypes.memmove(buf, ctypes.byref(wt.DWORD(cbsize)), 4)
             ok = setupapi.SetupDiGetDeviceInterfaceDetailW(hinfo, ctypes.byref(di), buf,
                                                            needed.value, None, ctypes.byref(dev))
             path = ""
             if ok:
-                # detail struct: {DWORD cbSize; WCHAR DevicePath[ANYSIZE_ARRAY];} -> path at +4
-                path = ctypes.wstring_at(buf, needed.value // 2 - 2).split("\x00")[0]
+                # path starts right after the DWORD cbSize field
+                path = ctypes.wstring_at(ctypes.addressof(buf) + 4).split("\x00")[0]
 
             desc = _bus_reported_desc(setupapi, hinfo, dev)
             if path:
