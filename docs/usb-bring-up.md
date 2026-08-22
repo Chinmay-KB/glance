@@ -41,11 +41,19 @@ with `ERROR_INVALID_HANDLE (6)` — on a perfectly valid handle. Worse: calling 
 partially-declared ctypes prototype segfaulted the interpreter instead of failing cleanly.
 **Cause:** the 2014 client opened the device with `FILE_FLAG_OVERLAPPED`; we omitted the
 flag. On Win10 x64, winusb.sys rejects synchronous handles outright.
-**Fix:** open with `FILE_FLAG_OVERLAPPED` — and accept the consequences: every
-`WinUsb_ControlTransfer` / `WinUsb_ReadPipe` must pass a proper `OVERLAPPED` with a real
-event, pass **NULL** for the bytes-transferred out-pointer (that parameter must be NULL for
-overlapped calls), then `WaitForSingleObject` + `GetOverlappedResult` for the count. Timeouts
-are ours to implement: `WaitForSingleObject(..., ms)` then `CancelIoEx` on timeout.
+**Fix:** open with `FILE_FLAG_OVERLAPPED` and keep reads fully overlapped (`OVERLAPPED`
+struct with event, `WaitForSingleObject` timeout, `CancelIoEx` abort,
+`GetOverlappedResult` for counts, NULL bytes-transferred pointer as required).
+
+### 3b. But control transfers must NOT be overlapped
+Discovered the hard way after the fix above: issuing `WinUsb_ControlTransfer` fully
+overlapped (OVERLAPPED passed, NULL length pointer) **hangs indefinitely** against this
+driver state — NOTIFY "completes" but READY never returns, and the frame pipe starves.
+The 2014 client's convention works every time: plain blocking call, real length pointer,
+**no OVERLAPPED argument at all**, even though the handle is overlapped-flagged.
+A byte-faithful replica (`_debug_seq.py`) pulled frames at ~50fps through that path;
+the "correct" modern variant starves. Paradoxical but settled: reads overlapped,
+controls blocking.
 
 ### 4. Wrong pipe-type constant rejected good pipes
 **Symptom:** `WinUsb_QueryPipe` returns two pipes; code aborted with "Pipes are not bulk".
@@ -61,6 +69,23 @@ Poetic detail: our very first captured frame — pulled over the same wire that 
 was the consent prompt itself asking to be accepted (`shots/shot_20260822_013520.png`,
 480×800 RGB565). Grant once per session; subsequent READY/frame cycles then run without
 re-prompting until disconnect.
+
+### Session rules learned on the second live session
+
+- **Consent is per client session, not per boot.** Every new process that opens the
+  interface re-prompts. NOTIFY returning instantly does NOT mean granted — the data pipe
+  simply stays silent until the tap. A 60s poller with no human watching = zero frames,
+  every time.
+- **One long-lived session beats many short ones.** The working capture pattern is a
+  single process that opens, waits for the tap (up to ~90s), then serves *all* consumers
+  (screenshot + recording) from one stream. Multi-process capture means multi-tap.
+- **The phone screen must be awake and unlocked** for the prompt to be tappable. Locked
+  phones silently never grant. First success came from an awake phone; hours of "starving"
+  reads later turned out to be consent prompts nobody could see.
+- Raw stream measured: **~47fps sustained** (21ms/frame), first frame lands ~1.5–4s after
+  the tap. Throughput is not the bottleneck; the recorder encode pipe (~17fps into MP4)
+  currently is, and the muxer trusts frame counts over arrival timestamps (8s wall clock
+  → 4.6s of video). Both are recorder-side defects, not USB ones.
 
 ## Debugging technique that cracked it
 
@@ -78,5 +103,7 @@ re-prompting until disconnect.
 |---|---|
 | M1 detection | working live (device name resolved from bus-reported descriptor) |
 | M2 single frame | working live (RGB565 480×800 decoded correctly) |
-| M3 auto-reconnect | code present, unverified against plug/unplug |
-| M4 recording | pipeline proven on fake source; live capture pending |
+| M3 auto-reconnect | code present; spec now clear: one long-lived supervisor owning the session |
+| M4 recording | **working live**: 8s capture → real H.264 MP4 (`out/live_test.mp4`); recorder pipe + timestamps need fixing (~17fps encoded vs ~47 raw) |
+| M5 browser viewer | built, hardware test pending |
+| M6 MCP server | scaffolded (5 tools) — will consume the supervisor's session |
