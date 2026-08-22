@@ -205,7 +205,7 @@ class UsbFrameSource(FrameSource):
             if not wu.WinUsb_SetPipePolicy(husb, pid, _SHORT_PACKET_TERMINATE, 1, ctypes.byref(one)):
                 raise SourceError("WinUsb_SetPipePolicy(SHORT_PACKET_TERMINATE) failed")
 
-        if not self._control(CTL_NOTIFY, timeout_ms=30000,
+        if not self._control(CTL_NOTIFY,
                              what="NOTIFY (projection consent)"):
             raise SourceError("NOTIFY control transfer failed")
         wu.WinUsb_ResetPipe(husb, self._pipe_ctl)
@@ -233,34 +233,23 @@ class UsbFrameSource(FrameSource):
         return self._control(CTL_FORCE, value=value)
 
     # -- low level ----------------------------------------------------------
-    def _control(self, request: int, value: int = 0, timeout_ms: int = 5000,
+    def _control(self, request: int, value: int = 0,
                  what: str = "control transfer") -> bool:
+        # Faithful to the 2014 client: plain blocking call, real length
+        # pointer, NO overlapped — even though the handle is overlapped-
+        # flagged. The fully-overlapped variant (NULL length ptr) hangs
+        # indefinitely against this winusb driver state; the original
+        # convention completes in <5ms and has run on Win10 for a decade.
         pkt = WINUSB_SETUP_PACKET(RequestType=0x21, Request=request, Value=value)
-        ev = self._k32.CreateEventW(None, True, False, None)
-        if not ev:
-            raise SourceError("CreateEventW failed")
-        try:
-            ov = _OVERLAPPED(hEvent=ev)
-            if self._wu.WinUsb_ControlTransfer(self._husb, pkt, None, 0,
-                                               None, ctypes.byref(ov)):
-                return True
-            gle = ctypes.GetLastError()
-            if gle != _ERROR_IO_PENDING:
-                raise SourceError(f"{what} failed immediately (gle={gle})")
-            wr = self._k32.WaitForSingleObject(ev, timeout_ms)
-            if wr == 0x00000102:  # WAIT_TIMEOUT
-                self._k32.CancelIoEx(self._hfile, None)
-                self._k32.WaitForSingleObject(ev, 2000)
-                raise SourceError(
-                    f"{what} timed out after {timeout_ms / 1000:.0f}s — "
-                    "is a consent prompt waiting on the phone?")
-            got = ctypes.c_ulong(0)
-            if not self._k32.GetOverlappedResult(self._hfile, ctypes.byref(ov),
-                                                 ctypes.byref(got), False):
-                raise SourceError(f"{what} failed (gle={ctypes.GetLastError()})")
-            return True
-        finally:
-            self._k32.CloseHandle(ev)
+        got = ctypes.c_ulong(0)
+        t0 = time.perf_counter()
+        if not self._wu.WinUsb_ControlTransfer(self._husb, pkt, None, 0,
+                                               ctypes.byref(got), None):
+            raise SourceError(f"{what} failed (gle={ctypes.GetLastError()})")
+        dt = time.perf_counter() - t0
+        if dt > 10.0:
+            raise SourceError(f"{what} stalled {dt:.1f}s — replug the phone")
+        return True
 
     def _read_pipe(self, timeout: float = 5.0) -> int | None:
         """Overlapped WinUsb_ReadPipe into self._buf. Returns bytes read or None."""
