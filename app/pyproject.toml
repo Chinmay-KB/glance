@@ -1,0 +1,12 @@
+[project]
+name = "wpmirror"
+version = "0.1.0"
+description = "Modern shell around the WP8.1 USB projection protocol (Lumia 1020)"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy",
+    "Pillow",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

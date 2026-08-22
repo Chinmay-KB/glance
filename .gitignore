@@ -4,18 +4,17 @@
 # researcher's local grep-copies of the read-only sources
 /research/refcopy/
 
-# scaffolder's workspace lands here when ready; tracked manually after review
-/app/
-
 # python
 __pycache__/
 *.pyc
 .venv/
 venv/
+.pytest_cache/
 
-# build/test output
+# local captures & build output (evidence PNGs live in docs/img/)
+/app/shots/
+/app/out/
 *.mp4
-*.png.tmp
 dist/
 build/
 
