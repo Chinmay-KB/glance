@@ -67,6 +67,21 @@ _GENERIC_READ_WRITE = 0x80000000 | 0x40000000
 _FILE_SHARE_RW = 0x1 | 0x2
 _OPEN_EXISTING = 3
 _INVALID_HANDLE = wt.HANDLE(-1).value
+# winusb.sys requires handles opened with FILE_FLAG_OVERLAPPED; without it
+# WinUsb_Initialize fails with ERROR_INVALID_HANDLE (6) on Win10 x64.
+_FILE_FLAG_OVERLAPPED = 0x40000000
+_ERROR_IO_PENDING = 997
+_ERROR_OPERATION_ABORTED = 995
+
+
+class _OVERLAPPED(ctypes.Structure):
+    class _U(ctypes.Union):
+        _fields_ = [("Pointer", ctypes.c_void_p), ("Offset", wt.DWORD),
+                    ("OffsetHigh", wt.DWORD)]
+    _anonymous_ = ("u",)
+    _fields_ = [("Internal", ctypes.POINTER(wt.ULONG)),
+                ("InternalHigh", ctypes.POINTER(wt.ULONG)), ("u", _U),
+                ("hEvent", wt.HANDLE)]
 
 
 def _winusb():
@@ -91,6 +106,13 @@ def _winusb():
                                    ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.c_void_p]
     wu.WinUsb_ResetPipe.argtypes = [ctypes.c_void_p, ctypes.c_ubyte]
     wu.WinUsb_AbortPipe.argtypes = [ctypes.c_void_p, ctypes.c_ubyte]
+    k32.GetOverlappedResult.argtypes = [wt.HANDLE, ctypes.POINTER(_OVERLAPPED),
+                                        ctypes.POINTER(ctypes.c_ulong), wt.BOOL]
+    k32.CancelIoEx.argtypes = [wt.HANDLE, ctypes.c_void_p]
+    k32.CreateEventW.restype = wt.HANDLE
+    k32.CreateEventW.argtypes = [wt.LPVOID, wt.BOOL, wt.BOOL, wt.LPCWSTR]
+    k32.WaitForSingleObject.restype = wt.DWORD
+    k32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
     return k32, wu
 
 
@@ -154,7 +176,7 @@ class UsbFrameSource(FrameSource):
             self.info.detail = path
 
         h = k32.CreateFileW(path, _GENERIC_READ_WRITE, _FILE_SHARE_RW, None,
-                            _OPEN_EXISTING, 0, None)  # sync handle: blocking ReadPipe
+                            _OPEN_EXISTING, _FILE_FLAG_OVERLAPPED, None)
         if h == _INVALID_HANDLE or h is None:
             raise SourceError(f"CreateFileW failed ({ctypes.GetLastError()}) for {path}")
         self._hfile = h
@@ -173,7 +195,7 @@ class UsbFrameSource(FrameSource):
         pd, pc = WINUSB_PIPE_INFORMATION(), WINUSB_PIPE_INFORMATION()
         wu.WinUsb_QueryPipe(husb, 0, 0, ctypes.byref(pd))
         wu.WinUsb_QueryPipe(husb, 0, 1, ctypes.byref(pc))
-        USBD_PIPE_TYPE_BULK = 3
+        USBD_PIPE_TYPE_BULK = 2  # UsbdPipeTypeControl=0, Isoch=1, Bulk=2, Interrupt=3
         if pd.PipeType != USBD_PIPE_TYPE_BULK or pc.PipeType != USBD_PIPE_TYPE_BULK:
             raise SourceError("Pipes are not bulk — not a projection interface")
         self._pipe_data, self._pipe_ctl = pd.PipeId, pc.PipeId
@@ -211,10 +233,60 @@ class UsbFrameSource(FrameSource):
         return self._control(CTL_FORCE, value=value)
 
     # -- low level ----------------------------------------------------------
-    def _control(self, request: int, value: int = 0) -> bool:
+    def _control(self, request: int, value: int = 0, timeout_ms: int = 5000,
+                 what: str = "control transfer") -> bool:
         pkt = WINUSB_SETUP_PACKET(RequestType=0x21, Request=request, Value=value)
-        got = ctypes.c_ulong(0)
-        return bool(self._wu.WinUsb_ControlTransfer(self._husb, pkt, None, 0, ctypes.byref(got), None))
+        ev = self._k32.CreateEventW(None, True, False, None)
+        if not ev:
+            raise SourceError("CreateEventW failed")
+        try:
+            ov = _OVERLAPPED(hEvent=ev)
+            if self._wu.WinUsb_ControlTransfer(self._husb, pkt, None, 0,
+                                               None, ctypes.byref(ov)):
+                return True
+            gle = ctypes.GetLastError()
+            if gle != _ERROR_IO_PENDING:
+                raise SourceError(f"{what} failed immediately (gle={gle})")
+            wr = self._k32.WaitForSingleObject(ev, timeout_ms)
+            if wr == 0x00000102:  # WAIT_TIMEOUT
+                self._k32.CancelIoEx(self._hfile, None)
+                self._k32.WaitForSingleObject(ev, 2000)
+                raise SourceError(
+                    f"{what} timed out after {timeout_ms / 1000:.0f}s — "
+                    "is a consent prompt waiting on the phone?")
+            got = ctypes.c_ulong(0)
+            if not self._k32.GetOverlappedResult(self._hfile, ctypes.byref(ov),
+                                                 ctypes.byref(got), False):
+                raise SourceError(f"{what} failed (gle={ctypes.GetLastError()})")
+            return True
+        finally:
+            self._k32.CloseHandle(ev)
+
+    def _read_pipe(self, timeout: float = 5.0) -> int | None:
+        """Overlapped WinUsb_ReadPipe into self._buf. Returns bytes read or None."""
+        ev = self._k32.CreateEventW(None, True, False, None)
+        if not ev:
+            raise SourceError("CreateEventW failed")
+        try:
+            ov = _OVERLAPPED(hEvent=ev)
+            ok = self._wu.WinUsb_ReadPipe(self._husb, self._pipe_data, self._buf,
+                                          MAX_BUFFER, None, ctypes.byref(ov))
+            if not ok:
+                gle = ctypes.GetLastError()
+                if gle != _ERROR_IO_PENDING:
+                    return None
+            wr = self._k32.WaitForSingleObject(ev, int(timeout * 1000))
+            if wr == 0x00000102:  # WAIT_TIMEOUT
+                self._k32.CancelIoEx(self._hfile, None)
+                self._k32.WaitForSingleObject(ev, 2000)
+                return None
+            got = ctypes.c_ulong(0)
+            if not self._k32.GetOverlappedResult(self._hfile, ctypes.byref(ov),
+                                                 ctypes.byref(got), False):
+                return None
+            return got.value
+        finally:
+            self._k32.CloseHandle(ev)
 
     def read_frame(self) -> Frame | None:
         if not self._husb:
@@ -222,24 +294,22 @@ class UsbFrameSource(FrameSource):
         if self._stop.is_set():
             return None
         with self._read_lock:
-            if not self._control(CTL_READY):
+            if not self._control(CTL_READY, what="READY"):
                 raise SourceError("READY control transfer failed")
-            got = ctypes.c_ulong(0)
             t0 = time.perf_counter()
-            ok = self._wu.WinUsb_ReadPipe(self._husb, self._pipe_data, self._buf,
-                                          MAX_BUFFER, ctypes.byref(got), None)
+            got = self._read_pipe()
             dt = time.perf_counter() - t0
             self._last_dt = dt
-            if not ok or got.value < HEADER_OFFSET:
+            if not got or got < HEADER_OFFSET:
                 return None
-        hdr = parse_frame_header(memoryview(self._buf)[:got.value])
+        hdr = parse_frame_header(memoryview(self._buf)[:got])
         if hdr is None:
             return None
         w, hh = hdr["display"]
         bits = hdr["bits"]
         nbytes = w * hh * (bits // 8)
         addr = ctypes.addressof(self._buf) + HEADER_OFFSET
-        raw = ctypes.string_at(addr, min(nbytes, max(got.value - HEADER_OFFSET, 0)))
+        raw = ctypes.string_at(addr, min(nbytes, max(got - HEADER_OFFSET, 0)))
         if len(raw) < nbytes:
             return None
         if bits == 16:
