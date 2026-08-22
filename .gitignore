@@ -1,0 +1,24 @@
+# third-party reference clone — never ship it
+/reference/
+
+# researcher's local grep-copies of the read-only sources
+/research/refcopy/
+
+# scaffolder's workspace lands here when ready; tracked manually after review
+/app/
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# build/test output
+*.mp4
+*.png.tmp
+dist/
+build/
+
+# OS
+Thumbs.db
+.DS_Store
