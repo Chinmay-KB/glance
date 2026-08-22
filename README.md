@@ -17,21 +17,23 @@ Target hardware: any Windows Phone 8.1 device (developed against a Lumia 1020, R
 
 ## Status
 
-Day-one build. Milestones:
+Day-one build — and the USB path is already **live**: plain Python detects the phone and
+pulls real frames over ctypes WinUSB on Windows 10 x64. No driver install, no compiler.
 
 | # | Milestone | Status |
 |---|---|---|
-| M1 | USB device detection | 🚧 |
-| M2 | Single-frame pull over WinUSB | 🚧 |
-| M3 | Auto-reconnect ("seamless") loop | |
-| M4 | MP4 screen recording | |
-| M5 | Browser viewer | |
-| M6 | MCP server for agent control | |
+| M1 | USB device detection | ✅ live (Lumia 909, RM-875) |
+| M2 | Single-frame pull over WinUSB | ✅ live (RGB565 480×800 decoded) |
+| M3 | Auto-reconnect ("seamless") loop | 🚧 built, plug/unplug unverified |
+| M4 | MP4 screen recording | 🚧 pipeline proven on synthetic source |
+| M5 | Browser viewer | 🚧 MJPEG server built, hardware test pending |
+| M6 | MCP server for agent control | scaffolded (5 tools) |
 | M7 | Input injection spike | |
 
 ## Docs
 
 - [`research/PROTOCOL.md`](research/PROTOCOL.md) — full decode of the WP8.1 projection wire protocol (device GUID, bulk pipes, control transfers, frame header layout)
+- [`docs/usb-bring-up.md`](docs/usb-bring-up.md) — every bug between "interface exists" and "frame on screen": x64 ctypes pitfalls, the overlapped-handle requirement, the consent flow
 - [`PLAN.md`](PLAN.md) — build plan with acceptance criteria per milestone
 - [`BRIEFING.md`](BRIEFING.md) — machine ground truth and constraints
 
