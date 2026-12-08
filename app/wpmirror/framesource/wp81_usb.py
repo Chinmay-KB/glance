@@ -316,6 +316,39 @@ class UsbFrameSource(FrameSource):
         return Frame(width=w, height=hh, rgb=rgb, orientation=hdr["orientation"],
                      bits=bits, timestamp=time.time(), source="usb")
 
+    def read_raw(self):
+        """One READY + bulk read, returned unconverted for lossless capture.
+
+        Hot-path rules (see rawcapture.py): send READY, read, stamp, copy.
+        No RGB conversion, no allocation beyond one bytes copy of the transfer.
+        ``t_done_ns`` is taken the instant the read completes. Returns a
+        RawPull with status 'ok' | 'empty' (nothing within the timeout) |
+        'bad-header'.
+        """
+        from ..rawcapture import RawPull
+        if not self._husb:
+            raise SourceError("UsbFrameSource not open")
+        if self._stop.is_set():
+            return None
+        with self._read_lock:
+            t_ready = time.perf_counter_ns()
+            if not self._control(CTL_READY, what="READY"):
+                raise SourceError("READY control transfer failed")
+            got = self._read_pipe()
+            t_done = time.perf_counter_ns()
+            self._last_dt = (t_done - t_ready) / 1e9
+            if not got or got < HEADER_OFFSET:
+                return RawPull(t_ready, t_done, "empty")
+            payload = ctypes.string_at(ctypes.addressof(self._buf), got)
+        hdr = parse_frame_header(memoryview(payload)[:HEADER_OFFSET])
+        if hdr is None or hdr["bits"] not in (16, 24, 32):
+            return RawPull(t_ready, t_done, "bad-header", payload)
+        w, h = hdr["display"]
+        if got - HEADER_OFFSET < w * h * (hdr["bits"] // 8):
+            return RawPull(t_ready, t_done, "bad-header", payload)
+        return RawPull(t_ready, t_done, "ok", payload, w, h, hdr["bits"],
+                       hdr["orientation"])
+
     @property
     def last_read_seconds(self) -> float:
         return getattr(self, "_last_dt", 0.0)
